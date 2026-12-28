@@ -1,4 +1,5 @@
 import path from "path";
+import { pipeline } from "stream/promises";
 import express from "express";
 import { GetObjectCommand } from "@aws-sdk/client-s3";
 import { upload } from "../middleware/upload.js";
@@ -22,6 +23,13 @@ function getStorageType() {
  * @desc    Stream uploaded media securely from AWS S3 (or local disk fallback)
  */
 router.get("/media/*", async (req, res, next) => {
+  // Stop the S3 request if the visitor leaves early. Otherwise its connection is never
+  // released, and once all 50 are stuck no image loads for anyone.
+  const s3Request = new AbortController();
+  res.on("close", () => {
+    if (!res.writableFinished) s3Request.abort();
+  });
+
   try {
     const rawKey = req.params[0];
     if (!rawKey) {
@@ -44,7 +52,7 @@ router.get("/media/*", async (req, res, next) => {
       Key: key,
     });
 
-    const s3Item = await client.send(command);
+    const s3Item = await client.send(command, { abortSignal: s3Request.signal });
 
     res.setHeader("Content-Type", s3Item.ContentType || "application/octet-stream");
     if (s3Item.ContentLength) {
@@ -55,8 +63,13 @@ router.get("/media/*", async (req, res, next) => {
     }
     res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
 
-    s3Item.Body.pipe(res);
+    // pipeline (unlike pipe) closes both sides if either one fails or disconnects
+    await pipeline(s3Item.Body, res);
   } catch (error) {
+    // The visitor has gone, or the image was cut off part-way: no error page can be sent
+    if (s3Request.signal.aborted || res.headersSent) {
+      return res.destroy();
+    }
     if (error.name === "NoSuchKey" || error.$metadata?.httpStatusCode === 404) {
       return res.status(404).send("Media not found");
     }
