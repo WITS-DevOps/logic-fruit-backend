@@ -1,6 +1,6 @@
 import express from "express";
 import { ConflictError } from "../config/adminStore.js";
-import { MODULES } from "../config/modules.js";
+import { TEAM_MODULE } from "../config/modules.js";
 import {
   clearSessionCookie,
   getClientIp,
@@ -17,6 +17,7 @@ import {
   endSession,
   inviteHandler,
   listActivity,
+  listModules,
   listRoles,
   listUsers,
   recordActivity,
@@ -159,11 +160,12 @@ router.post(
 );
 
 // ----------------------------------------------------------------------------
-// Everything below is for super admins only
+// Everything below is for super admins and people with Team & Access. The service limits what the
+// latter can do.
 // ----------------------------------------------------------------------------
 router.use((req, res, next) => {
-  if (req.session?.user.role === ROLES.SUPER_ADMIN && !req.session.mustSetPassword) return next();
-  res.status(403).json({ success: false, message: "Only a super admin can do this." });
+  if (req.session?.modules.has(TEAM_MODULE) && !req.session.mustSetPassword) return next();
+  res.status(403).json({ success: false, message: "Your role does not include Team & Access." });
 });
 
 async function sendInvite(res, status, { user, oneTimePassword }, isNew) {
@@ -181,7 +183,7 @@ async function sendInvite(res, status, { user, oneTimePassword }, isNew) {
 router.get(
   "/users",
   route(async (req, res) => {
-    res.json({ success: true, data: await listUsers() });
+    res.json({ success: true, data: await listUsers(req.session) });
   })
 );
 
@@ -192,7 +194,7 @@ router.get(
 router.post(
   "/users",
   route(async (req, res) => {
-    const invite = await inviteHandler(req.body || {}, req.session.user);
+    const invite = await inviteHandler(req.body || {}, req.session);
     await log(req, "Invited", invite.user.email);
     await sendInvite(res, 201, invite, true);
   })
@@ -202,7 +204,7 @@ router.post(
 router.put(
   "/users/:id",
   route(async (req, res) => {
-    const user = await updateHandler(req.params.id, req.body || {});
+    const user = await updateHandler(req.params.id, req.body || {}, req.session);
     await log(req, "Updated the access of", user.email);
     res.json({ success: true, user: await toPublicUser(user) });
   })
@@ -212,7 +214,7 @@ router.put(
 router.delete(
   "/users/:id",
   route(async (req, res) => {
-    const user = await removeHandler(req.params.id);
+    const user = await removeHandler(req.params.id, req.session);
     await log(req, "Removed the access of", user.email);
     res.json({ success: true });
   })
@@ -225,7 +227,7 @@ router.delete(
 router.post(
   "/users/:id/one-time-password",
   route(async (req, res) => {
-    const reset = await resetWithOneTimePassword(req.params.id);
+    const reset = await resetWithOneTimePassword(req.params.id, req.session);
     await log(req, "Sent a one-time password to", reset.user.email);
     await sendInvite(res, 200, reset, false);
   })
@@ -235,8 +237,7 @@ router.post(
 router.get(
   "/roles",
   route(async (req, res) => {
-    const modules = MODULES.map(({ id, label }) => ({ id, label }));
-    res.json({ success: true, data: await listRoles(), modules });
+    res.json({ success: true, data: await listRoles(req.session), modules: listModules(req.session) });
   })
 );
 
@@ -247,7 +248,7 @@ router.get(
 router.post(
   "/roles",
   route(async (req, res) => {
-    const role = await createRole(req.body || {});
+    const role = await createRole(req.body || {}, req.session);
     await log(req, "Created the role", `${role.name}: ${role.modules.join(", ")}`);
     res.status(201).json({ success: true });
   })
@@ -257,7 +258,7 @@ router.post(
 router.put(
   "/roles/:id",
   route(async (req, res) => {
-    const role = await updateRole(req.params.id, req.body || {});
+    const role = await updateRole(req.params.id, req.body || {}, req.session);
     await log(req, "Updated the role", `${role.name}: ${role.modules.join(", ")}`);
     res.json({ success: true });
   })
@@ -267,16 +268,17 @@ router.put(
 router.delete(
   "/roles/:id",
   route(async (req, res) => {
-    const role = await removeRole(req.params.id);
+    const role = await removeRole(req.params.id, req.session);
     await log(req, "Deleted the role", role.name);
     res.json({ success: true });
   })
 );
 
-/** @route GET /api/admin/activity */
+/** @route GET /api/admin/activity - super admins only, as it also shows what team managers did */
 router.get(
   "/activity",
   route(async (req, res) => {
+    if (req.session.user.role !== ROLES.SUPER_ADMIN) throw new AccountError("Only a super admin can do this.", 403);
     res.json({ success: true, data: await listActivity(200) });
   })
 );

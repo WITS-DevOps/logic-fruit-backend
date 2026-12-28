@@ -1,3 +1,6 @@
+/** Lets people manage employees and roles, within the limits of canGrant (adminUserService). */
+export const TEAM_MODULE = "team";
+
 /**
  * The parts of the CMS a role can give access to, and the API routes that belong to each.
  * A new CMS module only has to be added here to be protected and to show up in the roles.
@@ -11,6 +14,8 @@ export const MODULES = [
   { id: "inquiries", label: "Form Inquiries", route: "inquiries" },
   { id: "emails", label: "Email Templates", route: "email-templates", uploadFolders: ["email-assets"] },
   { id: "consents", label: "Cookie Consent", route: "consents" },
+  // Its routes are under /admin, which checks this module by itself
+  { id: TEAM_MODULE, label: "Team & Access", route: null },
 ];
 
 const firstPart = (path) => path.split("/")[1]?.toLowerCase();
@@ -47,5 +52,5 @@ export function canUploadTo(folder, allowed) {
 /** Listing any other folder could include files of every module, so that takes full access. */
 export function canListFolder(folder, allowed) {
   const owner = ownerOfFolder(folder);
-  return owner ? allowed.has(owner.id) : MODULES.every((m) => allowed.has(m.id));
+  return owner ? allowed.has(owner.id) : MODULES.every((m) => !m.route || allowed.has(m.id));
 }
