@@ -1,5 +1,6 @@
 import express from "express";
 import { ConflictError } from "../config/adminStore.js";
+import { MODULES } from "../config/modules.js";
 import {
   clearSessionCookie,
   getClientIp,
@@ -12,18 +13,22 @@ import {
   AccountError,
   ROLES,
   changePassword,
+  createRole,
   endSession,
   inviteHandler,
   listActivity,
+  listRoles,
   listUsers,
   recordActivity,
   removeHandler,
+  removeRole,
   resetWithOneTimePassword,
   signIn,
   startSession,
   toPublicUser,
   updateHandler,
   updateOwnInfo,
+  updateRole,
 } from "../services/adminUserService.js";
 import { MAX_PASSWORD_LENGTH } from "../services/passwordService.js";
 
@@ -57,7 +62,7 @@ const route = (handler) => async (req, res, next) => {
 
 async function openSession(req, res, user, mustSetPassword) {
   setSessionCookie(req, res, await startSession(user, mustSetPassword));
-  res.json({ success: true, mustSetPassword, user: toPublicUser(user) });
+  res.json({ success: true, mustSetPassword, user: await toPublicUser(user) });
 }
 
 /**
@@ -114,10 +119,13 @@ router.post(
 /**
  * @route   GET /api/admin/me
  */
-router.get("/me", (req, res) => {
-  const { user, mustSetPassword } = req.session;
-  res.json({ success: true, mustSetPassword, user: toPublicUser(user) });
-});
+router.get(
+  "/me",
+  route(async (req, res) => {
+    const { user, mustSetPassword } = req.session;
+    res.json({ success: true, mustSetPassword, user: await toPublicUser(user) });
+  })
+);
 
 /**
  * @route   PUT /api/admin/me
@@ -128,7 +136,7 @@ router.put(
   route(async (req, res) => {
     const user = await updateOwnInfo(req.session.user, req.body || {});
     await log(req, "Updated their own details");
-    res.json({ success: true, user: toPublicUser(user) });
+    res.json({ success: true, user: await toPublicUser(user) });
   })
 );
 
@@ -162,7 +170,7 @@ async function sendInvite(res, status, { user, oneTimePassword }, isNew) {
   const emailSent = await sendOneTimePassword({ user, oneTimePassword, isNew });
   res.status(status).json({
     success: true,
-    user: toPublicUser(user),
+    user: await toPublicUser(user),
     emailSent,
     // Only shown when the email failed, so it can be passed on personally
     ...(emailSent ? {} : { oneTimePassword }),
@@ -196,7 +204,7 @@ router.put(
   route(async (req, res) => {
     const user = await updateHandler(req.params.id, req.body || {});
     await log(req, "Updated the access of", user.email);
-    res.json({ success: true, user: toPublicUser(user) });
+    res.json({ success: true, user: await toPublicUser(user) });
   })
 );
 
@@ -220,6 +228,48 @@ router.post(
     const reset = await resetWithOneTimePassword(req.params.id);
     await log(req, "Sent a one-time password to", reset.user.email);
     await sendInvite(res, 200, reset, false);
+  })
+);
+
+/** @route GET /api/admin/roles */
+router.get(
+  "/roles",
+  route(async (req, res) => {
+    const modules = MODULES.map(({ id, label }) => ({ id, label }));
+    res.json({ success: true, data: await listRoles(), modules });
+  })
+);
+
+/**
+ * @route   POST /api/admin/roles
+ * @body    { name, modules: ["blogs", "jobs"] }
+ */
+router.post(
+  "/roles",
+  route(async (req, res) => {
+    const role = await createRole(req.body || {});
+    await log(req, "Created the role", `${role.name}: ${role.modules.join(", ")}`);
+    res.status(201).json({ success: true });
+  })
+);
+
+/** @route PUT /api/admin/roles/:id */
+router.put(
+  "/roles/:id",
+  route(async (req, res) => {
+    const role = await updateRole(req.params.id, req.body || {});
+    await log(req, "Updated the role", `${role.name}: ${role.modules.join(", ")}`);
+    res.json({ success: true });
+  })
+);
+
+/** @route DELETE /api/admin/roles/:id */
+router.delete(
+  "/roles/:id",
+  route(async (req, res) => {
+    const role = await removeRole(req.params.id);
+    await log(req, "Deleted the role", role.name);
+    res.json({ success: true });
   })
 );
 

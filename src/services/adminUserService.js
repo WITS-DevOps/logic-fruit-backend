@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { adminStore, ConflictError } from "../config/adminStore.js";
+import { MODULES } from "../config/modules.js";
 import {
   createOneTimePassword,
   describePasswordProblem,
@@ -82,8 +83,19 @@ function describeStatus(user) {
   return isPasswordExpired(user) ? "password_expired" : "active";
 }
 
+// The ids of all modules this person can use: everything their roles allow, taken together
+function allowedModules(user, roles) {
+  if (user.role === ROLES.SUPER_ADMIN) return MODULES.map((m) => m.id);
+  const own = roles.filter((role) => user.roleIds?.includes(role.id));
+  return MODULES.map((m) => m.id).filter((id) => own.some((role) => role.modules.includes(id)));
+}
+
 /** The only shape in which a user ever leaves the backend. Hashes stay inside. */
-export function toPublicUser(user) {
+export async function toPublicUser(user) {
+  return describeUser(user, await adminStore().list("role"));
+}
+
+function describeUser(user, roles) {
   return {
     id: user.id,
     name: user.name,
@@ -91,6 +103,8 @@ export function toPublicUser(user) {
     jobTitle: user.jobTitle,
     phone: user.phone,
     role: user.role,
+    roles: roles.filter((role) => user.roleIds?.includes(role.id)).map(({ id, name }) => ({ id, name })),
+    modules: allowedModules(user, roles),
     status: describeStatus(user),
     passwordExpiresAt: passwordExpiresAt(user),
     oneTimeExpiresAt: user.oneTimeHash ? user.oneTimeExpiresAt : null,
@@ -105,11 +119,86 @@ async function findByEmail(email) {
 }
 
 export async function listUsers() {
-  const users = await adminStore().list("user");
-  return users.sort((a, b) => a.name.localeCompare(b.name)).map(toPublicUser);
+  const [users, roles] = await Promise.all([adminStore().list("user"), adminStore().list("role")]);
+  return users.sort((a, b) => a.name.localeCompare(b.name)).map((user) => describeUser(user, roles));
 }
 
-async function createUser(details, role, createdBy) {
+// ----------------------------------------------------------------------------
+// Roles: a name plus the modules it opens. People can have several.
+// ----------------------------------------------------------------------------
+export async function listRoles() {
+  const [roles, users] = await Promise.all([adminStore().list("role"), adminStore().list("user")]);
+  return roles
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map(({ id, name, modules }) => ({
+      id,
+      name,
+      modules,
+      people: users.filter((user) => user.roleIds?.includes(id)).length,
+    }));
+}
+
+function readRole({ name, modules }) {
+  const wanted = Array.isArray(modules) ? modules : [];
+  if (wanted.some((id) => !MODULES.some((m) => m.id === id))) throw new AccountError("Unknown module.");
+  if (!wanted.length) throw new AccountError("Please choose at least one module.");
+  return {
+    name: cleanText(name, "role name", { max: 40, required: true }),
+    modules: MODULES.map((m) => m.id).filter((id) => wanted.includes(id)),
+  };
+}
+
+const roleNameKey = (name) => name.toLowerCase();
+
+async function reserveRoleName(name, roleId) {
+  try {
+    await adminStore().create({ kind: "role_name", id: roleNameKey(name), roleId });
+  } catch (error) {
+    if (error instanceof ConflictError) throw new AccountError("There is already a role with this name.", 409);
+    throw error;
+  }
+}
+
+async function getRole(id) {
+  const role = await adminStore().get("role", String(id));
+  if (!role) throw new AccountError("This role no longer exists.", 404);
+  return role;
+}
+
+export async function createRole(details) {
+  const role = { kind: "role", id: crypto.randomUUID(), ...readRole(details), createdAt: now() };
+  await reserveRoleName(role.name, role.id);
+  return adminStore().create(role);
+}
+
+export async function updateRole(id, details) {
+  const role = await getRole(id);
+  const changes = readRole(details);
+  const isRenamed = roleNameKey(changes.name) !== roleNameKey(role.name);
+  if (isRenamed) await reserveRoleName(changes.name, role.id);
+  const updated = await adminStore().update("role", role.id, changes);
+  if (isRenamed) await adminStore().remove("role_name", roleNameKey(role.name));
+  return updated;
+}
+
+/** People keep their account but lose what this role allowed. */
+export async function removeRole(id) {
+  const role = await getRole(id);
+  await adminStore().remove("role", role.id);
+  await adminStore().remove("role_name", roleNameKey(role.name));
+  return role;
+}
+
+async function readRoleIds(roleIds) {
+  const wanted = Array.isArray(roleIds) ? [...new Set(roleIds)] : [];
+  const roles = await adminStore().list("role");
+  if (wanted.some((id) => !roles.some((role) => role.id === id))) {
+    throw new AccountError("One of the chosen roles no longer exists. Please refresh and try again.");
+  }
+  return wanted;
+}
+
+async function createUser(details, role, createdBy, roleIds = []) {
   const email = normalizeEmail(details.email);
   const oneTimePassword = createOneTimePassword();
   const user = {
@@ -118,6 +207,7 @@ async function createUser(details, role, createdBy) {
     email,
     ...readBasicInfo(details),
     role,
+    roleIds,
     suspended: false,
     passwordHash: null,
     previousHashes: [],
@@ -143,8 +233,8 @@ async function createUser(details, role, createdBy) {
   return { user, oneTimePassword };
 }
 
-export function inviteHandler(details, invitedBy) {
-  return createUser(details, ROLES.CMS_HANDLER, invitedBy.id);
+export async function inviteHandler(details, invitedBy) {
+  return createUser(details, ROLES.CMS_HANDLER, invitedBy.id, await readRoleIds(details.roleIds));
 }
 
 /** Only used by scripts/create-super-admin.mjs. No API route can create a super admin. */
@@ -164,6 +254,7 @@ export async function updateHandler(id, details) {
   const email = normalizeEmail(details.email);
   const suspended = details.suspended === true;
   const info = readBasicInfo(details);
+  const roleIds = details.roleIds === undefined ? user.roleIds || [] : await readRoleIds(details.roleIds);
 
   if (email !== user.email) {
     try {
@@ -181,6 +272,7 @@ export async function updateHandler(id, details) {
   const updated = await adminStore().update("user", user.id, {
     ...info,
     email,
+    roleIds,
     suspended,
     sessionVersion: user.sessionVersion + (endSessions ? 1 : 0),
   });
@@ -344,7 +436,14 @@ export async function findSession(token) {
       .update("session", session.id, { lastSeenAt: now() })
       .catch(() => {}); // signed out in the meantime
   }
-  return { user, mustSetPassword: session.mustSetPassword };
+
+  // Read every time, so a change of someone's roles applies to their very next click
+  const roles = user.role === ROLES.SUPER_ADMIN ? [] : await adminStore().list("role");
+  return {
+    user,
+    mustSetPassword: session.mustSetPassword,
+    modules: new Set(allowedModules(user, roles)),
+  };
 }
 
 export async function endSession(token) {

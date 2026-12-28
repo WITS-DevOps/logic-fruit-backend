@@ -12,8 +12,17 @@ import {
 } from "../config/s3.js";
 import { isLocalStorageActive } from "../config/storageMode.js";
 import { neverRunScripts } from "../middleware/security.js";
+import { canListFolder, canUploadTo } from "../config/modules.js";
 
 const router = express.Router();
+
+// Runs after the form is read: people can only add files to the folders of their own modules
+const NOT_IN_ROLE = "Your role does not include this part of the CMS. Please ask your super admin.";
+const requireOwnFolder = (defaultFolder) => (req, res, next) => {
+  req.body.folder ||= defaultFolder;
+  if (canUploadTo(req.body.folder, req.session.modules)) return next();
+  res.status(403).json({ success: false, message: NOT_IN_ROLE });
+};
 
 function getStorageType() {
   return isLocalStorageActive() ? "local" : (isS3Configured() ? "s3" : "not_configured");
@@ -85,7 +94,7 @@ router.get("/media/*", async (req, res, next) => {
  * @route   POST /api/upload/image
  * @desc    Upload a single image (to S3 or local uploads)
  */
-router.post("/image", upload.single("image"), async (req, res, next) => {
+router.post("/image", upload.single("image"), requireOwnFolder("images"), async (req, res, next) => {
   try {
     if (!req.file) {
       return res.status(400).json({
@@ -94,7 +103,7 @@ router.post("/image", upload.single("image"), async (req, res, next) => {
       });
     }
 
-    const folder = req.body.folder || "images";
+    const { folder } = req.body;
     const fileUrl = await uploadFileToStorage(req.file, folder);
 
     res.status(201).json({
@@ -114,7 +123,7 @@ router.post("/image", upload.single("image"), async (req, res, next) => {
  * @route   POST /api/upload/video
  * @desc    Upload a single video (to S3 or local uploads)
  */
-router.post("/video", upload.single("video"), async (req, res, next) => {
+router.post("/video", upload.single("video"), requireOwnFolder("videos"), async (req, res, next) => {
   try {
     if (!req.file) {
       return res.status(400).json({
@@ -130,7 +139,7 @@ router.post("/video", upload.single("video"), async (req, res, next) => {
       });
     }
 
-    const folder = req.body.folder || "videos";
+    const { folder } = req.body;
     const fileUrl = await uploadFileToStorage(req.file, folder);
 
     res.status(201).json({
@@ -150,7 +159,7 @@ router.post("/video", upload.single("video"), async (req, res, next) => {
  * @route   POST /api/upload/pdf
  * @desc    Upload a whitepaper PDF file
  */
-router.post("/pdf", upload.single("pdf"), async (req, res, next) => {
+router.post("/pdf", upload.single("pdf"), requireOwnFolder("whitepapers"), async (req, res, next) => {
   try {
     if (!req.file) {
       return res.status(400).json({
@@ -166,7 +175,7 @@ router.post("/pdf", upload.single("pdf"), async (req, res, next) => {
       });
     }
 
-    const folder = req.body.folder || "whitepapers";
+    const { folder } = req.body;
     const fileUrl = await uploadFileToStorage(req.file, folder);
 
     res.status(201).json({
@@ -186,7 +195,7 @@ router.post("/pdf", upload.single("pdf"), async (req, res, next) => {
  * @route   POST /api/upload/multiple
  * @desc    Upload multiple images (up to 10)
  */
-router.post("/multiple", upload.array("images", 10), async (req, res, next) => {
+router.post("/multiple", upload.array("images", 10), requireOwnFolder("gallery"), async (req, res, next) => {
   try {
     if (!req.files || req.files.length === 0) {
       return res.status(400).json({
@@ -195,7 +204,7 @@ router.post("/multiple", upload.array("images", 10), async (req, res, next) => {
       });
     }
 
-    const folder = req.body.folder || "gallery";
+    const { folder } = req.body;
     const uploadPromises = req.files.map((file) => uploadFileToStorage(file, folder));
     const urls = await Promise.all(uploadPromises);
 
@@ -217,7 +226,10 @@ router.post("/multiple", upload.array("images", 10), async (req, res, next) => {
  */
 router.get("/images", async (req, res, next) => {
   try {
-    const folder = req.query.folder || "";
+    const folder = String(req.query.folder || "");
+    if (!canListFolder(folder, req.session.modules)) {
+      return res.status(403).json({ success: false, message: NOT_IN_ROLE });
+    }
     const images = await listFilesFromStorage(folder);
     res.json({
       success: true,

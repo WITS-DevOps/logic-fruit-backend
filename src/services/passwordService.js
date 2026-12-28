@@ -23,17 +23,47 @@ async function limited(task) {
   }
 }
 
+/**
+ * How a password is stored:
+ *   1. It is turned into a fingerprint (scrypt) that cannot be turned back into the password.
+ *   2. That fingerprint is encrypted (AES-256-GCM) with ADMIN_PASSWORD_KEY, which is only on
+ *      the server and never in the database. A copy of the database alone is worthless.
+ * Signing in makes the same fingerprint of what was typed and compares the two.
+ */
+function encryptionKey() {
+  const key = Buffer.from(process.env.ADMIN_PASSWORD_KEY || "", "hex");
+  if (key.length !== 32) {
+    throw new Error("ADMIN_PASSWORD_KEY is missing in .env. Create one with: openssl rand -hex 32");
+  }
+  return key;
+}
+
+function encrypt(text) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", encryptionKey(), iv);
+  const data = Buffer.concat([cipher.update(text, "utf8"), cipher.final()]);
+  return [iv, cipher.getAuthTag(), data].map((part) => part.toString("base64url")).join(".");
+}
+
+function decrypt(stored) {
+  const [iv, tag, data] = stored.split(".").map((part) => Buffer.from(part, "base64url"));
+  const decipher = crypto.createDecipheriv("aes-256-gcm", encryptionKey(), iv, { authTagLength: 16 });
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
+}
+
 export async function hashPassword(password) {
   const salt = crypto.randomBytes(16);
   const hash = await limited(() => scrypt(password.normalize("NFKC"), salt, 32, COST));
-  return `${salt.toString("base64url")}.${hash.toString("base64url")}`;
+  return encrypt(`${salt.toString("base64url")}.${hash.toString("base64url")}`);
 }
 
 // Compared against when there is no such account, so the answer takes equally long
 const NO_ACCOUNT_HASH = `${"A".repeat(22)}.${"A".repeat(43)}`;
 
 export async function passwordMatches(password, stored) {
-  const [salt, expected] = (stored || NO_ACCOUNT_HASH).split(".").map((s) => Buffer.from(s, "base64url"));
+  const fingerprint = stored ? decrypt(stored) : NO_ACCOUNT_HASH;
+  const [salt, expected] = fingerprint.split(".").map((s) => Buffer.from(s, "base64url"));
   const actual = await limited(() => scrypt(password.normalize("NFKC"), salt, 32, COST));
   return crypto.timingSafeEqual(actual, expected) && Boolean(stored);
 }

@@ -1,4 +1,5 @@
-import { findSession, recordActivity } from "../services/adminUserService.js";
+import { canUploadAnywhere, findModuleOfPath, isSharedPath, isUploadPath } from "../config/modules.js";
+import { ROLES, findSession, recordActivity } from "../services/adminUserService.js";
 
 /**
  * How the CMS login travels: the session lives in a cookie that scripts on the page cannot
@@ -60,6 +61,14 @@ function isListed(routes, req) {
 
 const refuse = (res, status, message) => res.status(status).json({ success: false, message });
 
+/** Whether the roles of this person include the part of the CMS a request is for. */
+function isWithinRoles(session, req) {
+  if (session.user.role === ROLES.SUPER_ADMIN || isSharedPath(req.path)) return true;
+  if (isUploadPath(req.path)) return canUploadAnywhere(session.modules);
+  const module = findModuleOfPath(req.path);
+  return Boolean(module) && session.modules.has(module.id);
+}
+
 /**
  * Guards the whole API: public routes stay open, everything else needs a login.
  */
@@ -75,10 +84,17 @@ export async function protectApi(req, res, next) {
         return refuse(res, 403, "Please create your new password first.");
       }
       req.session = session;
-      req.isAdmin = !session.mustSetPassword;
       res.set("Cache-Control", "no-store");
-      logContentChange(req, res);
-      return next();
+      if (isWithinRoles(session, req)) {
+        req.isAdmin = !session.mustSetPassword;
+        logContentChange(req, res);
+        return next();
+      }
+      // Outside their roles people can do exactly what every visitor of the website can
+      if (!isListed(PUBLIC_ROUTES, req)) {
+        return refuse(res, 403, "Your role does not include this part of the CMS. Please ask your super admin.");
+      }
+      return continueAsVisitor(req, next);
     }
 
     // The CMS is told that its session has ended even on public routes. Otherwise people would
@@ -88,13 +104,17 @@ export async function protectApi(req, res, next) {
       return refuse(res, 401, "Please sign in to the CMS to continue.");
     }
 
-    // Visitors only ever get published content, whatever they ask for
-    if (req.query.status) req.query.status = "published";
-    delete req.query.preview;
-    next();
+    continueAsVisitor(req, next);
   } catch (error) {
     next(error);
   }
+}
+
+// Visitors only ever get published content, whatever they ask for
+function continueAsVisitor(req, next) {
+  if (req.query.status) req.query.status = "published";
+  delete req.query.preview;
+  next();
 }
 
 // Writes every successful change to the activity log. Account changes log themselves, in words.
