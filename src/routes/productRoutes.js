@@ -92,6 +92,12 @@ router.get("/:slug", async (req, res, next) => {
       });
     }
 
+    // Visitors only learn that a draft exists, so its page can say it isn't published yet
+    if (product.status === "draft" && !req.isAdmin) {
+      const { id, slug, title, type, status } = product;
+      return res.json({ success: true, data: { id, slug, title, type, status } });
+    }
+
     res.json({
       success: true,
       data: product,

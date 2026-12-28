@@ -38,7 +38,7 @@ router.get("/:slug", async (req, res, next) => {
 
     const job = await dynamoService.getBySlugOrId("job", slug);
 
-    if (!job) {
+    if (!job || (job.status === "draft" && !req.isAdmin)) {
       return res.status(404).json({
         success: false,
         message: "Job opening not found",

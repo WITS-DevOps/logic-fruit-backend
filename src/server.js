@@ -9,6 +9,7 @@ import { connectDB } from "./config/db.js";
 import { isS3Configured } from "./config/s3.js";
 import { isLocalStorageActive } from "./config/storageMode.js";
 import { errorHandler } from "./middleware/errorHandler.js";
+import { protectApi } from "./middleware/adminSession.js";
 
 import blogRoutes from "./routes/blogRoutes.js";
 import newsRoutes from "./routes/newsRoutes.js";
@@ -72,6 +73,9 @@ app.use(
     allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With", "X-Environment"],
   })
 );
+
+// Middleware: only public routes are open, everything else needs an admin session
+app.use("/api", protectApi);
 
 // Middleware: Body parsers
 app.use(express.json());

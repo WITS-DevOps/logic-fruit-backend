@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import express from "express";
+import { createAdminSession, getConfiguredPasscode } from "../middleware/adminSession.js";
 
 const router = express.Router();
 
@@ -9,12 +10,10 @@ const attemptsByIp = new Map();
 const MAX_ATTEMPTS = 10;
 const WINDOW_MS = 15 * 60 * 1000;
 
+// nginx sets X-Real-IP itself. X-Forwarded-For can be made up by the visitor, which would
+// let them get around the attempt limit.
 function getClientIp(req) {
-  return (
-    req.headers["x-forwarded-for"]?.toString().split(",")[0]?.trim() ||
-    req.socket?.remoteAddress ||
-    "unknown"
-  );
+  return req.headers["x-real-ip"] || req.socket?.remoteAddress || "unknown";
 }
 
 function isRateLimited(ip) {
@@ -43,15 +42,6 @@ function clearAttempts(ip) {
   attemptsByIp.delete(ip);
 }
 
-function getConfiguredPasscode() {
-  return (
-    process.env.ADMIN_PASSCODE ||
-    process.env.ADMIN_PORTAL_PASSCODE ||
-    process.env.CMS_PASSCODE ||
-    ""
-  );
-}
-
 // Timing-safe comparison so passcode length / content can't be probed via timing.
 function passcodesMatch(provided, expected) {
   if (!provided || !expected) return false;
@@ -67,7 +57,8 @@ function passcodesMatch(provided, expected) {
 
 /**
  * @route   POST /api/admin/verify
- * @desc    Verify the LFT admin portal passcode. Comparison happens ONLY on the backend.
+ * @desc    Verify the LFT admin portal passcode and start an admin session.
+ *          Comparison happens ONLY on the backend.
  * @body    { passcode: string }
  */
 router.post("/verify", (req, res) => {
@@ -106,6 +97,7 @@ router.post("/verify", (req, res) => {
     return res.json({
       success: true,
       message: "Access granted.",
+      ...createAdminSession(),
     });
   }
 
