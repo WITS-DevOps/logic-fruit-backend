@@ -29,14 +29,20 @@ async function ensureDbFile() {
  */
 async function readAllItems() {
   await ensureDbFile();
-  try {
-    const raw = await fs.promises.readFile(DB_FILE, "utf8");
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch (error) {
-    console.error("Error reading local_db.json:", error.message);
-    return [];
-  }
+  // An unreadable file has to be an error. Treated as empty, the next change would save over it.
+  const parsed = JSON.parse(await fs.promises.readFile(DB_FILE, "utf8"));
+  if (!Array.isArray(parsed)) throw new Error("local_db.json does not contain a list");
+  return parsed;
+}
+
+/** Runs changes one after the other. At the same time they would overwrite each other. */
+let lastChange = Promise.resolve();
+function oneAtATime(change) {
+  return (...args) => {
+    const result = lastChange.then(() => change(...args));
+    lastChange = result.catch(() => {});
+    return result;
+  };
 }
 
 /**
@@ -292,3 +298,7 @@ export const localDataService = {
     return deleted || { id };
   },
 };
+
+for (const change of ["create", "update", "reorder", "delete"]) {
+  localDataService[change] = oneAtATime(localDataService[change]);
+}
