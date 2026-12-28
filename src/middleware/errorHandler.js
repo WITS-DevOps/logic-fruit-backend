@@ -10,9 +10,12 @@ export function errorHandler(err, req, res, next) {
     });
   }
 
-  // General error response
-  res.status(err.status || 500).json({
+  if (res.headersSent) return next(err);
+
+  // Messages of unexpected errors can reveal how the server works, so they stay in its log
+  const status = err.status || 500;
+  res.status(status).json({
     success: false,
-    message: err.message || "An unexpected error occurred on the server.",
+    message: status < 500 && err.message ? err.message : "An unexpected error occurred on the server.",
   });
 }

@@ -1,4 +1,5 @@
 import express from "express";
+import { ROLES } from "../services/adminUserService.js";
 import {
   verifyEmailConnection,
   sendEmail,
@@ -7,6 +8,12 @@ import {
 import { emailTemplateService } from "../services/emailTemplateService.js";
 
 const router = express.Router();
+
+// Free-form emails in the company's name are only for super admins
+router.use((req, res, next) => {
+  if (req.session?.user.role === ROLES.SUPER_ADMIN) return next();
+  res.status(403).json({ success: false, message: "Only a super admin can do this." });
+});
 
 /**
  * @route   GET /api/email/status

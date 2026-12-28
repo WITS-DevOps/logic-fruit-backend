@@ -1,90 +1,108 @@
-import crypto from "crypto";
-
-const SESSION_HOURS = 12;
-
-// Without ADMIN_SESSION_SECRET, sessions still work but end whenever the server restarts.
-const fallbackSecret = crypto.randomBytes(32).toString("hex");
-
-export function getConfiguredPasscode() {
-  return (
-    process.env.ADMIN_PASSCODE ||
-    process.env.ADMIN_PORTAL_PASSCODE ||
-    process.env.CMS_PASSCODE ||
-    ""
-  );
-}
-
-// The passcode is part of the signature, so changing it signs everyone out.
-function sign(payload) {
-  const secret = process.env.ADMIN_SESSION_SECRET || fallbackSecret;
-  return crypto
-    .createHmac("sha256", secret)
-    .update(`${payload}.${getConfiguredPasscode()}`)
-    .digest("base64url");
-}
+import { findSession, recordActivity } from "../services/adminUserService.js";
 
 /**
- * Creates the session token returned by POST /api/admin/verify.
+ * How the CMS login travels: the session lives in a cookie that scripts on the page cannot
+ * read (HttpOnly) and that browsers never send from another website (SameSite). The CMS also
+ * adds the X-CMS-Request header, which other websites are not able to do.
  */
-export function createAdminSession() {
-  const expiresAt = Date.now() + SESSION_HOURS * 60 * 60 * 1000;
-  const payload = `${expiresAt}.${crypto.randomBytes(16).toString("base64url")}`;
-  return { token: `${payload}.${sign(payload)}`, expiresAt };
+const CMS_HEADER = "x-cms-request";
+
+// nginx sets this header. "__Host-" cookies are only accepted over HTTPS and for this exact host.
+const isHttps = (req) => req.headers["x-forwarded-proto"] === "https";
+const cookieName = (req) => (isHttps(req) ? "__Host-lft_admin" : "lft_admin");
+
+function cookieOptions(req) {
+  // A CMS on another domain than its API (e.g. a Vercel preview) needs ADMIN_COOKIE_SAMESITE=none
+  const sameSite = process.env.ADMIN_COOKIE_SAMESITE === "none" && isHttps(req) ? "none" : "strict";
+  return { httpOnly: true, secure: isHttps(req), sameSite, path: "/" };
 }
 
-/**
- * Checks the "Authorization: Bearer <token>" header.
- */
-export function hasAdminSession(req) {
-  if (!getConfiguredPasscode()) return false;
-
-  const [, token] = /^Bearer (\S+)$/i.exec(req.headers.authorization || "") || [];
-  if (!token) return false;
-
-  const cut = token.lastIndexOf(".");
-  const payload = token.slice(0, cut);
-  const given = Buffer.from(token.slice(cut + 1));
-  const expected = Buffer.from(sign(payload));
-  if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
-    return false;
-  }
-  return Number(payload.split(".")[0]) > Date.now();
+export function setSessionCookie(req, res, token) {
+  res.cookie(cookieName(req), token, cookieOptions(req));
 }
 
-// Everything the public website needs. Any route not listed here requires an admin session.
+export function clearSessionCookie(req, res) {
+  res.clearCookie(cookieName(req), cookieOptions(req));
+}
+
+export function readSessionToken(req) {
+  const wanted = `${cookieName(req)}=`;
+  const cookie = (req.headers.cookie || "").split(/;\s*/).find((c) => c.startsWith(wanted));
+  return cookie ? cookie.slice(wanted.length) : "";
+}
+
+// nginx sets X-Real-IP itself. X-Forwarded-For can be made up by the visitor.
+export function getClientIp(req) {
+  const ip = String(req.headers["x-real-ip"] || req.socket?.remoteAddress || "unknown");
+  return ip.replace(/^::ffff:/, "").slice(0, 60);
+}
+
+// Everything the public website needs. Any route not listed here requires a login.
 const PUBLIC_ROUTES = [
   ["GET", /^\/(health|sitemap\.xml)$/],
   ["GET", /^\/upload\/media\/.+/],
   ["GET", /^\/(blogs|news|whitepapers|products|jobs)(\/[^/]+)?$/],
   ["POST", /^\/(inquiries|consents)$/],
-  ["POST", /^\/admin\/verify$/],
+  ["POST", /^\/admin\/(login|logout)$/],
 ];
 
-function isPublicRoute(req) {
+// All that is possible between using a one-time password and choosing a new one
+const SETUP_ROUTES = [
+  ["GET", /^\/admin\/me$/],
+  ["POST", /^\/admin\/(password|logout)$/],
+];
+
+function isListed(routes, req) {
   const method = req.method === "HEAD" ? "GET" : req.method;
   const path = req.path.replace(/(.)\/$/, "$1");
-  return PUBLIC_ROUTES.some(([m, pattern]) => m === method && pattern.test(path));
+  return routes.some(([m, pattern]) => m === method && pattern.test(path));
 }
 
+const refuse = (res, status, message) => res.status(status).json({ success: false, message });
+
 /**
- * Guards the whole API: public routes stay open, everything else needs an admin session.
+ * Guards the whole API: public routes stay open, everything else needs a login.
  */
-export function protectApi(req, res, next) {
-  req.isAdmin = hasAdminSession(req);
-  if (req.isAdmin) return next();
+export async function protectApi(req, res, next) {
+  try {
+    const usesCms = req.headers[CMS_HEADER] === "1";
+    const token = usesCms ? readSessionToken(req) : "";
+    const session = token ? await findSession(token) : null;
+    const isSignInOrOut = /^\/admin\/(login|logout)\/?$/.test(req.path);
 
-  // An expired session is reported even on public routes. Otherwise an admin would just see
-  // their drafts disappear instead of being asked to sign in again.
-  const isExpiredSession = Boolean(req.headers.authorization);
-  if (isExpiredSession || !isPublicRoute(req)) {
-    return res.status(401).json({
-      success: false,
-      message: "Please unlock the CMS portal to continue.",
-    });
+    if (session && !isSignInOrOut) {
+      if (session.mustSetPassword && !isListed(SETUP_ROUTES, req)) {
+        return refuse(res, 403, "Please create your new password first.");
+      }
+      req.session = session;
+      req.isAdmin = !session.mustSetPassword;
+      res.set("Cache-Control", "no-store");
+      logContentChange(req, res);
+      return next();
+    }
+
+    // The CMS is told that its session has ended even on public routes. Otherwise people would
+    // just see their drafts disappear instead of being asked to sign in again.
+    if ((usesCms && !isSignInOrOut) || !isListed(PUBLIC_ROUTES, req)) {
+      if (token) clearSessionCookie(req, res);
+      return refuse(res, 401, "Please sign in to the CMS to continue.");
+    }
+
+    // Visitors only ever get published content, whatever they ask for
+    if (req.query.status) req.query.status = "published";
+    delete req.query.preview;
+    next();
+  } catch (error) {
+    next(error);
   }
+}
 
-  // Visitors only ever get published content, whatever they ask for
-  if (req.query.status) req.query.status = "published";
-  delete req.query.preview;
-  next();
+// Writes every successful change to the activity log. Account changes log themselves, in words.
+function logContentChange(req, res) {
+  if (["GET", "HEAD"].includes(req.method) || /^\/admin\/|\/preview\/?$/.test(req.path)) return;
+  const action = { POST: "Added content", DELETE: "Deleted content" }[req.method] || "Updated content";
+  const entry = { user: req.session.user, action, target: req.path.slice(1), ip: getClientIp(req) };
+  res.on("finish", () => {
+    if (res.statusCode < 400) recordActivity(entry);
+  });
 }

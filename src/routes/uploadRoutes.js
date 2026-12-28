@@ -11,6 +11,7 @@ import {
   UPLOADS_ROOT,
 } from "../config/s3.js";
 import { isLocalStorageActive } from "../config/storageMode.js";
+import { neverRunScripts } from "../middleware/security.js";
 
 const router = express.Router();
 
@@ -40,6 +41,8 @@ router.get("/media/*", async (req, res, next) => {
     // 1. Local storage mode fallback
     if (isLocalStorageActive()) {
       const localFilePath = path.join(UPLOADS_ROOT, key);
+      if (!localFilePath.startsWith(UPLOADS_ROOT + path.sep)) return res.status(404).send("Media not found");
+      neverRunScripts(res, express.static.mime.lookup(localFilePath));
       return res.sendFile(localFilePath);
     }
 
@@ -55,6 +58,7 @@ router.get("/media/*", async (req, res, next) => {
     const s3Item = await client.send(command, { abortSignal: s3Request.signal });
 
     res.setHeader("Content-Type", s3Item.ContentType || "application/octet-stream");
+    neverRunScripts(res, s3Item.ContentType);
     if (s3Item.ContentLength) {
       res.setHeader("Content-Length", s3Item.ContentLength);
     }

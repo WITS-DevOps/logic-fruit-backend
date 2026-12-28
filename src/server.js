@@ -10,6 +10,13 @@ import { isS3Configured } from "./config/s3.js";
 import { isLocalStorageActive } from "./config/storageMode.js";
 import { errorHandler } from "./middleware/errorHandler.js";
 import { protectApi } from "./middleware/adminSession.js";
+import {
+  isAllowedOrigin,
+  neverRunScripts,
+  onlyOwnRecords,
+  requireKnownOrigin,
+  securityHeaders,
+} from "./middleware/security.js";
 
 import blogRoutes from "./routes/blogRoutes.js";
 import newsRoutes from "./routes/newsRoutes.js";
@@ -30,59 +37,39 @@ const __dirname = path.dirname(__filename);
 
 // Initialize Express app
 const app = express();
+app.disable("x-powered-by");
 const PORT = process.env.PORT || 5000;
 
 // Connect to Database
 connectDB();
 
-// Middleware: CORS
-// Allows localhost, production frontend, preview branches, and any custom CLIENT_URL
-const allowedOrigins = [
-  "http://localhost:5173",
-  "http://localhost:3000",
-  "https://logic-fruit.com",
-  "https://www.logic-fruit.com",
-  "https://logic-fruit-ui.vercel.app",
-  ...(process.env.STAGING_URL ? [process.env.STAGING_URL.trim()] : []),
-  ...(process.env.CLIENT_URL
-    ? process.env.CLIENT_URL.split(",").map((url) => url.trim())
-    : []),
-];
+app.use(securityHeaders);
 
+// Middleware: CORS
+// Only our own websites (plus CLIENT_URL and STAGING_URL) can use this API from a browser
 app.use(
   cors({
-    origin: (origin, callback) => {
-      // Allow requests with no origin (curl, mobile, server-to-server)
-      if (!origin) return callback(null, true);
-
-      // Check if origin matches allowed list, localhost, or IP
-      const isAllowed =
-        allowedOrigins.includes("*") ||
-        allowedOrigins.includes(origin) ||
-        origin.includes("localhost") ||
-        origin.includes("127.0.0.1") ||
-        origin.includes("vercel.app");
-
-      if (isAllowed) {
-        return callback(null, true);
-      }
-      return callback(null, true);
-    },
+    origin: (origin, callback) => callback(null, !origin || isAllowedOrigin(origin)),
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With", "X-Environment"],
+    allowedHeaders: ["Content-Type", "X-Requested-With", "X-Environment", "X-CMS-Request"],
   })
 );
 
-// Middleware: only public routes are open, everything else needs an admin session
-app.use("/api", protectApi);
+// Middleware: only public routes are open, everything else needs a CMS login
+app.use("/api", requireKnownOrigin, protectApi);
 
 // Middleware: Body parsers
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
 // Serve local uploads folder statically
-app.use("/uploads", express.static(path.join(__dirname, "../uploads")));
+app.use(
+  "/uploads",
+  express.static(path.join(__dirname, "../uploads"), {
+    setHeaders: (res) => neverRunScripts(res, res.getHeader("Content-Type")),
+  })
+);
 
 // Legacy WordPress uploads redirect (Redirects old email PDF links directly to media streaming endpoint)
 app.get(["/wp-content/uploads/*", "/uploads/legacy-wp/*"], (req, res) => {
@@ -106,16 +93,19 @@ app.get("/api/health", (req, res) => {
   res.json({
     status: "ok",
     message: "Logic Fruit Backend API is running smoothly",
-    mode: isLocal ? "local" : "aws",
-    database: isLocal
-      ? "Local File Storage (backend/data/local_db.json)"
-      : `AWS DynamoDB (${process.env.DYNAMODB_TABLE_NAME || "logicfruit_cms"})`,
-    storage: isLocal
-      ? "Local Storage (/uploads)"
-      : (isS3Configured() ? `AWS S3 (${process.env.AWS_S3_BUCKET_NAME})` : "AWS S3 (Not configured)"),
-    email: process.env.SMTP_USER
-      ? `Configured (${process.env.SMTP_USER})`
-      : "Not configured",
+    // Technical details are only for people who are signed in
+    ...(req.isAdmin && {
+      mode: isLocal ? "local" : "aws",
+      database: isLocal
+        ? "Local File Storage (backend/data/local_db.json)"
+        : `AWS DynamoDB (${process.env.DYNAMODB_TABLE_NAME || "logicfruit_cms"})`,
+      storage: isLocal
+        ? "Local Storage (/uploads)"
+        : (isS3Configured() ? `AWS S3 (${process.env.AWS_S3_BUCKET_NAME})` : "AWS S3 (Not configured)"),
+      email: process.env.SMTP_USER
+        ? `Configured (${process.env.SMTP_USER})`
+        : "Not configured",
+    }),
     timestamp: new Date().toISOString(),
   });
 });
@@ -123,13 +113,13 @@ app.get("/api/health", (req, res) => {
 // API Routes
 app.use("/api/admin", adminAuthRoutes);
 app.use("/api/upload", uploadRoutes);
-app.use("/api/blogs", blogRoutes);
-app.use("/api/news", newsRoutes);
-app.use("/api/whitepapers", whitepaperRoutes);
-app.use("/api/products", productRoutes);
-app.use("/api/jobs", jobRoutes);
-app.use("/api/inquiries", inquiryRoutes);
-app.use("/api/consents", consentRoutes);
+app.use("/api/blogs", onlyOwnRecords("blog"), blogRoutes);
+app.use("/api/news", onlyOwnRecords("news"), newsRoutes);
+app.use("/api/whitepapers", onlyOwnRecords("whitepaper"), whitepaperRoutes);
+app.use("/api/products", onlyOwnRecords("product"), productRoutes);
+app.use("/api/jobs", onlyOwnRecords("job"), jobRoutes);
+app.use("/api/inquiries", onlyOwnRecords("inquiry"), inquiryRoutes);
+app.use("/api/consents", onlyOwnRecords("consent"), consentRoutes);
 app.use("/api/email", emailRoutes);
 app.use("/api/email-templates", emailTemplateRoutes);
 
@@ -142,7 +132,8 @@ app.get("/api/sitemap.xml", async (req, res) => {
     res.setHeader("Cache-Control", "public, max-age=3600");
     res.send(xml);
   } catch (err) {
-    res.status(500).json({ success: false, message: "Could not generate sitemap", error: err.message });
+    console.error("❌ Could not generate sitemap:", err.message);
+    res.status(500).json({ success: false, message: "Could not generate sitemap" });
   }
 });
 

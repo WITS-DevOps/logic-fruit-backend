@@ -3,6 +3,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { S3Client, PutObjectCommand, ListObjectsV2Command } from "@aws-sdk/client-s3";
 import { isLocalStorageActive } from "./storageMode.js";
+import { assertGenuineFile } from "../middleware/upload.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -99,7 +100,18 @@ async function getLocalFiles(dir, prefix = "") {
  * @returns {Promise<string>} Public URL of the uploaded file
  */
 export async function uploadFileToStorage(file, folder = "uploads") {
-  const cleanOriginalName = file.originalname.replace(/\s+/g, "-").toLowerCase();
+  assertGenuineFile(file);
+  // Folder names stay simple, so a file can never end up outside the storage folder
+  if (!/^[a-z0-9_-]+(\/[a-z0-9_-]+)*$/i.test(folder)) {
+    const error = new Error("This is not a valid folder name.");
+    error.status = 400;
+    throw error;
+  }
+  const cleanOriginalName = path
+    .basename(file.originalname.replace(/\\/g, "/"))
+    .replace(/\s+/g, "-")
+    .replace(/[^\p{L}\p{N}._()-]/gu, "")
+    .toLowerCase();
   const uniqueName = `${Date.now()}-${cleanOriginalName}`;
 
   // 1. Local Storage Mode
